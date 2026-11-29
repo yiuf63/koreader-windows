@@ -5,34 +5,48 @@ local lfs = require("libs/libkoreader-lfs")
 local util = require("util")
 require("ffi/posix_h")
 
--- There is no `getuid` on Windows (and no root/capability model either); the
--- whole plugin is built around `ntpd`/`ntpdate` and a Unix-style privileged
--- clock, none of which exist there.
-if jit.os == "Windows" then
-    return { disabled = true, }
+-- Two implementations, chosen once:
+--
+--   * Windows has no `ntpd`/`ntpdate` and no POSIX privileged clock, so it gets
+--     its own pair of modules (an SNTP query, then `SetSystemTime`) in
+--     `frontend/device/windows/`. Nothing below the `else` branch is used there.
+--   * Every other platform keeps the `ntpd`/`ntpdate` route unchanged.
+--
+-- This is a plain branch rather than a rewrite of the Unix path so that the
+-- platforms upstream supports keep exactly the code they had.
+local is_windows = jit.os == "Windows"
+
+local Snntp, SystemClock
+if is_windows then
+    Snntp = require("device/windows/sntp")
+    SystemClock = require("device/windows/system_clock")
 end
 
--- We need to be root to be able to set the time (CAP_SYS_TIME)
-if C.getuid() ~= 0 then
-    return { disabled = true, }
+if not is_windows then
+    -- We need to be root to be able to set the time (CAP_SYS_TIME)
+    if C.getuid() ~= 0 then
+        return { disabled = true, }
+    end
 end
 
 local ntp_cmd
--- Check if we have access to ntpd or ntpdate
-local ntpd = util.which("ntpd")
-if ntpd then
-    -- Make sure it's actually busybox's implementation, as the syntax may otherwise differ...
-    -- (Of particular note, Kobo ships busybox ntpd, but not ntpdate; and Kindle ships ntpdate and !busybox ntpd).
-    local sym = lfs.symlinkattributes(ntpd)
-    if sym and sym.mode == "link" and string.sub(sym.target, -7) == "busybox" then
-        ntp_cmd = "ntpd -q -n -p pool.ntp.org"
+if not is_windows then
+    -- Check if we have access to ntpd or ntpdate
+    local ntpd = util.which("ntpd")
+    if ntpd then
+        -- Make sure it's actually busybox's implementation, as the syntax may otherwise differ...
+        -- (Of particular note, Kobo ships busybox ntpd, but not ntpdate; and Kindle ships ntpdate and !busybox ntpd).
+        local sym = lfs.symlinkattributes(ntpd)
+        if sym and sym.mode == "link" and string.sub(sym.target, -7) == "busybox" then
+            ntp_cmd = "ntpd -q -n -p pool.ntp.org"
+        end
     end
-end
-if not ntp_cmd and util.which("ntpdate") then
-    ntp_cmd = "ntpdate pool.ntp.org"
-end
-if not ntp_cmd then
-    return { disabled = true, }
+    if not ntp_cmd and util.which("ntpdate") then
+        ntp_cmd = "ntpdate pool.ntp.org"
+    end
+    if not ntp_cmd then
+        return { disabled = true, }
+    end
 end
 
 local InfoMessage = require("ui/widget/infomessage")
@@ -89,7 +103,26 @@ local function syncNTP()
     UIManager:show(info)
     UIManager:forceRePaint()
     local txt
-    if runNTPClient() ~= 0 then
+    if is_windows then
+        -- No `ntpd`/`ntpdate` and no POSIX privileged clock: ask a server
+        -- directly, then set the clock through `SetSystemTime`. Setting the
+        -- clock needs an elevated process, and the reason reported back when it
+        -- is not covers that case in words a user can act on.
+        local unix_time, query_err = Snntp.query("pool.ntp.org")
+        if not unix_time then
+            txt = T(_("Failed to retrieve time from server: %1."), query_err)
+        else
+            local applied, apply_err = SystemClock.set_system_time(unix_time)
+            if not applied then
+                txt = T(_("Retrieved the time, but could not set the clock: %1."), apply_err)
+            else
+                local now = SystemClock.get_system_time()
+                txt = now
+                    and T(_("New time is %1."), os.date("%Y-%m-%d %H:%M:%S", now))
+                    or _("Time synchronized.")
+            end
+        end
+    elseif runNTPClient() ~= 0 then
         txt = _("Failed to retrieve time from server. Please check your network configuration.")
     else
         txt = currentTime()
